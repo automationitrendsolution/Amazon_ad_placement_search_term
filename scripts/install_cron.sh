@@ -27,7 +27,6 @@ CRON_MINUTE="${CRON_MINUTE:-15}"
 # saves the CSV in data/reports/ and upserts its rows into
 # itrend.search_term_placement_data (upsert on row_key: no duplicates).
 # CRON_RUN_ARGS="--save-reports" keeps files only (no MySQL).
-RUN_ARGS="--save-reports" keeps files only (no MySQL).
 RUN_ARGS="${CRON_RUN_ARGS---load}"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }

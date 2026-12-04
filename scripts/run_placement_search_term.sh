@@ -5,8 +5,8 @@
 #  * uses the project's virtualenv interpreter;
 #  * passes the protected .env explicitly (python-dotenv loads it -- the file is
 #    never sourced by the shell, so passwords with $ or quotes are safe);
-#  * takes a non-blocking flock so an overrunning run makes the next one exit
-#    instead of overlapping;
+#  * takes a non-blocking flock so an overrunning run makes the next one skip
+#    (exit 0, "SKIPPED" in the cron log) instead of overlapping;
 #  * exits with the Python process's status, so failures are nonzero.
 #
 # Which report(s) run is decided by the application in the calendar timezone
@@ -41,8 +41,10 @@ cd "$PROJECT_DIR" || exit 2
 # kernel releases it even if the run is killed.
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
-    echo "$(stamp) SKIPPED another placement search term run is still in progress (lock $LOCK_FILE)" >&2
-    exit 11
+    # Not an error: the previous hourly run is still loading and will finish
+    # the job.  Exit 0 so cron does not report a failure.
+    echo "$(stamp) SKIPPED previous run is still in progress (lock $LOCK_FILE); nothing to do"
+    exit 0
 fi
 
 echo "$(stamp) START placement search term automation (pid $$)"
