@@ -184,3 +184,21 @@ def test_history_url_is_the_us_entity(settings):
     assert settings.history_url(REPORT_ID_TODAY) == (
         f"https://advertising.amazon.com/reporting/history?entityId={ENTITY_ID}&reportId={REPORT_ID_TODAY}"
     )
+
+
+def test_run_skips_quietly_while_previous_run_holds_the_lock(settings, engine):
+    from app.runlock import run_lock
+
+    downloads = FakeDownloads(settings, {"today": csv_text(line())})
+    pipeline = PlacementPipeline(
+        settings,
+        RunOptions(mode=RunMode.LOAD, use_lock=True),
+        database_factory=lambda: open_database(engine),
+        download_fn=downloads,
+        reference_time=EVENING_LA,
+    )
+    with run_lock(settings.lock_file):  # the previous hourly run, still loading
+        summary = pipeline.run()  # must not raise
+    assert summary.skipped and not summary.error
+    assert downloads.calls == []
+    assert _count(engine) == 0

@@ -18,7 +18,7 @@ date / hour / campaign / ad group / target / search term / placement).
     python run.py --inspect-page          # test selectors on the live page, no clicks
 
 Exit codes: 0 success, 2 config, 3 authentication (needs a person),
-4 navigation, 6 download, 7 CSV, 8 transform, 9 database, 11 locked,
+4 navigation, 6 download, 7 CSV, 8 transform, 9 database, (another run in progress = skipped, exit 0),
 12 report ID, 13 report not ready, 14 date mismatch, 16 not every report loaded.
 """
 
@@ -36,7 +36,7 @@ from app.main import RunMode, RunOptions, PlacementPipeline, handle_failure
 
 _EXIT_CODES = """exit codes:
   0 success, 2 config, 3 authentication (needs a person), 4 navigation,
-  6 download, 7 CSV, 8 transform, 9 database, 11 locked, 12 report ID,
+  6 download, 7 CSV, 8 transform, 9 database, (another run in progress = skipped, exit 0), 12 report ID,
   13 report not ready, 14 date mismatch,
   16 --load / --save-reports: not every report was loaded
 """

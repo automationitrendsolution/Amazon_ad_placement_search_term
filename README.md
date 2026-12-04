@@ -47,7 +47,7 @@ flowchart LR
 | **4. Clean** | IDs become exact integers, money and counts become numbers, and blank text becomes `NULL`. Rows outside the allowed date range are refused. |
 | **5. Write** | Rows go to MySQL in batches of 50,000, each committed on its own. New rows are inserted, and rows already stored get the latest numbers. |
 
-The scheduled task runs **every hour at :15 IST**. Only one run can happen at a time: if the previous run is still busy, the next one skips (exit code `11`) and tries again an hour later.
+The scheduled task runs **every hour at :15 IST**. Only one run can happen at a time: if the previous run is still busy, the next one logs `Previous run is still in progress ... skipping this run` and exits `0` (no error); the following hour tries again.
 
 ---
 
@@ -277,9 +277,9 @@ For faster runs, change the saved report's period in Amazon Ads (*Report setting
 ## Troubleshooting
 
 <details>
-<summary><b>"Another placement search term run is in progress" (exit 11)</b></summary>
+<summary><b>"Previous run is still in progress; skipping this run"</b></summary>
 
-A run is already loading. This is normal with a 7-day report: a run takes about 70 minutes. Wait for it to finish (watch `logs\placement_search_term.log` for `upsert progress: … (NN%)`). **Don't delete the lock file.** The lock is released automatically when the run ends, even after a crash.
+Not an error (exit code `0`). A run is already loading. This is normal with a 7-day report: a run can take more than an hour. Wait for it to finish (watch `logs\placement_search_term.log` for `upsert progress: … (NN%)`). **Don't delete the lock file.** The lock is released automatically when the run ends, even after a crash.
 </details>
 
 <details>
@@ -331,7 +331,7 @@ Check the network connection to the MySQL server and the error in the log. Only 
 | `7` | The CSV isn't the expected report | Check the saved report's columns |
 | `8` | Bad values, or rows repeating a key | Read the log; it names the column |
 | `9` | Database error (that batch was rolled back) | Check the connection and the log |
-| `11` | Another run is in progress | Wait; the next hourly run retries |
+| `11` | Not used by scheduled runs any more: a run that finds another one in progress skips with exit `0` | Nothing to do |
 | `12` | Invalid report ID | Check `REPORT_ID_TODAY` |
 | `13` | Amazon didn't finish the report in time | Wait; the next hourly run retries |
 | `14` | Dates outside `MAX_REPORT_AGE_DAYS` | Check the report period |

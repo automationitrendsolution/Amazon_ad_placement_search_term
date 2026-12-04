@@ -41,6 +41,7 @@ from .exceptions import (
     AuthenticationError,
     ConfigurationError,
     DatabaseError,
+    LockError,
     NavigationError,
     ReportIdError,
     ReportsNotSavedError,
@@ -118,6 +119,8 @@ class RunSummary:
     saved_reports: list[SavedReport] = field(default_factory=list)
     error: str | None = None
     succeeded: bool = False
+    #: True when the previous run still held the lock and this one did nothing.
+    skipped: bool = False
 
     def log(self) -> None:
         end = self.finished_at or now_utc()
@@ -185,18 +188,32 @@ class PlacementPipeline:
 
     def run(self) -> RunSummary:
         self.settings.ensure_directories()
-        self._log_start()
         try:
             with run_lock(self.settings.lock_file, enabled=self.options.use_lock):
-                {
-                    RunMode.LOAD: lambda: self._run_reports(load_database=True),
-                    RunMode.SAVE_REPORTS: lambda: self._run_reports(load_database=False),
-                    RunMode.PROCESS_FILE: self._run_process_file,
-                    RunMode.CREATE_TABLE: self._run_create_table,
-                    RunMode.LOGIN: self._run_login,
-                    RunMode.CHECK_CONFIG: self._run_check_config,
-                    RunMode.INSPECT_PAGE: self._run_inspect_page,
-                }[self.options.mode]()
+                return self._run_locked()
+        except LockError:
+            # The previous hourly run is still loading (a big report can take
+            # longer than an hour).  That run will finish the job, so this one
+            # steps aside quietly instead of failing.
+            self.summary.skipped = True
+            logger.info(
+                "Previous run is still in progress (lock %s); skipping this run -- nothing to do.",
+                self.settings.lock_file,
+            )
+            return self.summary
+
+    def _run_locked(self) -> RunSummary:
+        self._log_start()
+        try:
+            {
+                RunMode.LOAD: lambda: self._run_reports(load_database=True),
+                RunMode.SAVE_REPORTS: lambda: self._run_reports(load_database=False),
+                RunMode.PROCESS_FILE: self._run_process_file,
+                RunMode.CREATE_TABLE: self._run_create_table,
+                RunMode.LOGIN: self._run_login,
+                RunMode.CHECK_CONFIG: self._run_check_config,
+                RunMode.INSPECT_PAGE: self._run_inspect_page,
+            }[self.options.mode]()
             self.summary.succeeded = True
         except AdFlowError as exc:
             self.summary.error = f"{type(exc).__name__}: {exc}"
