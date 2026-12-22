@@ -49,6 +49,8 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    and_,
+    case,
     create_engine,
     func,
     inspect,
@@ -74,7 +76,9 @@ TRANSIENT_MYSQL_ERRNOS = frozenset({1205, 1213, 2003, 2006, 2013, 2055})
 
 #: A committed batch whose connection drops is retried on a fresh connection
 #: this many times, after these waits (seconds), before the load gives up.
-BATCH_RETRY_DELAYS: tuple[float, ...] = (10.0, 30.0, 60.0, 120.0)
+#: ~30 minutes in all: long enough to ride out a server write stall (redo log
+#: full) or a restart, which is what a dropped connection usually means here.
+BATCH_RETRY_DELAYS: tuple[float, ...] = (15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 600.0)
 
 
 def _is_transient(exc: SQLAlchemyError) -> bool:
@@ -443,13 +447,14 @@ class PlacementDatabase:
         if dialect in ("mysql", "mariadb"):
             stmt = mysql.insert(table)
             if update_existing:
-                return stmt.on_duplicate_key_update({c: stmt.inserted[c] for c in updates})
+                return stmt.on_duplicate_key_update(_upsert_assignments(table, stmt.inserted, updates))
             return stmt.on_duplicate_key_update({"id": table.c.id})
         if dialect == "sqlite":  # the test suite
             stmt = sqlite.insert(table)
             if update_existing:
                 return stmt.on_conflict_do_update(
-                    index_elements=[ROW_KEY_COLUMN], set_={c: stmt.excluded[c] for c in updates}
+                    index_elements=[ROW_KEY_COLUMN],
+                    set_=dict(_upsert_assignments(table, stmt.excluded, updates)),
                 )
             return stmt.on_conflict_do_nothing(index_elements=[ROW_KEY_COLUMN])
         raise DatabaseError(f"Upsert / insert loads are not supported on {dialect}")
@@ -564,6 +569,35 @@ class PlacementDatabase:
 
     def dispose(self) -> None:
         self.engine.dispose()
+
+
+#: Columns that describe the load, not the report: changing only these is not a change.
+_LOAD_META_COLUMNS = ("loaded_at", "report_id")
+
+
+def _upsert_assignments(table: Table, new, columns: Sequence[str]) -> list[tuple[str, object]]:
+    """``SET`` list of an upsert that leaves rows with unchanged data untouched.
+
+    Every run re-sends the whole report (a week of rows).  If ``loaded_at``
+    were always overwritten, every one of those rows would really change and
+    MySQL would rewrite ~1M rows per run -- enough to fill the redo log, stall
+    the server and drop the connection.  Instead the meta columns take the
+    new value only when some report value differs (``<=>``, NULL-safe); for an
+    unchanged row every assignment then keeps the stored value, and InnoDB
+    skips the row without writing anything.
+
+    The meta columns come first: MySQL evaluates ``ON DUPLICATE KEY UPDATE``
+    assignments left to right, so the comparison must see the old values.
+    """
+    data = [c for c in columns if c not in _LOAD_META_COLUMNS]
+    meta = [c for c in _LOAD_META_COLUMNS if c in columns]
+    if not data:
+        return [(c, new[c]) for c in columns]
+    unchanged = and_(*(table.c[c].is_not_distinct_from(new[c]) for c in data))
+    assignments: list[tuple[str, object]] = [
+        (c, case((unchanged, table.c[c]), else_=new[c])) for c in meta
+    ]
+    return assignments + [(c, new[c]) for c in data]
 
 
 def _label(slices: Sequence[tuple[date, str]]) -> str:

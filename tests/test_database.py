@@ -17,12 +17,12 @@ from .conftest import csv_text, line, open_database
 LOADED = datetime(2026, 11, 20, 9, 15, tzinfo=timezone.utc)
 
 
-def _report(tmp_path: Path, rows: list[str], database: PlacementDatabase | None = None):
+def _report(tmp_path: Path, rows: list[str], database: PlacementDatabase | None = None, loaded_at: datetime = LOADED):
     path = tmp_path / "placement.csv"
     path.write_text(csv_text(rows), encoding="utf-8")
     columns = database.report_columns() if database is not None and database.exists() else None
     return transform_placement_report(
-        read_placement_report(path), report_id="r1", loaded_at=LOADED, today=None, max_age_days=95,
+        read_placement_report(path), report_id="r1", loaded_at=loaded_at, today=None, max_age_days=95,
         table_columns=columns,
     )
 
@@ -73,6 +73,28 @@ def test_same_file_twice_changes_nothing(engine, tmp_path):
     _load(database, _report(tmp_path, rows, database))
     with engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(database.table)).scalar_one() == 3
+
+
+def _loaded_at(database: PlacementDatabase) -> dict[int, datetime]:
+    t = database.table
+    with database.engine.connect() as conn:
+        return dict(conn.execute(select(t.c.hour, t.c.loaded_at)).all())
+
+
+def test_upsert_leaves_unchanged_rows_untouched(engine, tmp_path):
+    """Re-sending a week of rows must not rewrite the ones whose data is the same.
+
+    Overwriting loaded_at on every row made each run rewrite ~1M rows, which
+    filled MySQL's redo log, stalled the server and dropped the connection.
+    """
+    database = open_database(engine)
+    _load(database, _report(tmp_path, [line(hour=0, clicks=1), line(hour=1, clicks=1)]))
+    later = LOADED.replace(hour=13)
+    _load(database, _report(tmp_path, [line(hour=0, clicks=1), line(hour=1, clicks=7)], database, later))
+    stamps = _loaded_at(database)
+    assert stamps[0] == LOADED.replace(tzinfo=None)  # same data: row not rewritten
+    assert stamps[1] == later.replace(tzinfo=None)  # changed data: updated, new loaded_at
+    assert [c for _, _, c, _ in _rows(database)] == [1, 7]
 
 
 def test_insert_mode_keeps_existing_values(engine, tmp_path):

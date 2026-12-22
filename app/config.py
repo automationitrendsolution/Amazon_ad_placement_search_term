@@ -187,6 +187,9 @@ class DatabaseConfig:
     password: str = field(repr=False)
     pool_recycle_seconds: int = 1800
     connect_timeout_seconds: int = 30
+    #: Longest wait for one statement's reply / send.  Without it a silently
+    #: dropped connection hangs a run for hours instead of being retried.
+    query_timeout_seconds: int = 600
     ssl_ca: Path | None = None
     ssl_verify_cert: bool = False
     ssl_disabled: bool = False
@@ -194,6 +197,9 @@ class DatabaseConfig:
     def connect_args(self) -> dict[str, object]:
         """Driver kwargs for mysql-connector-python."""
         args: dict[str, object] = {"connection_timeout": self.connect_timeout_seconds}
+        if self.query_timeout_seconds:
+            args["read_timeout"] = self.query_timeout_seconds
+            args["write_timeout"] = self.query_timeout_seconds
         if self.ssl_disabled:
             args["ssl_disabled"] = True
             return args
@@ -390,6 +396,7 @@ def load_settings(env_file: Path | str | None = None, *, override: bool = False)
         password=_require("DB_PASSWORD"),
         pool_recycle_seconds=_get_int("DB_POOL_RECYCLE_SECONDS", 1800, minimum=60),
         connect_timeout_seconds=_get_int("DB_CONNECT_TIMEOUT_SECONDS", 30, minimum=1),
+        query_timeout_seconds=_get_int("DB_QUERY_TIMEOUT_SECONDS", 600, minimum=0),
         ssl_ca=ssl_ca,
         ssl_verify_cert=_get_bool("DB_SSL_VERIFY_CERT", False),
         ssl_disabled=_get_bool("DB_SSL_DISABLED", False),
@@ -487,7 +494,7 @@ def load_settings(env_file: Path | str | None = None, *, override: bool = False)
         retry_backoff_seconds=_get_float("RETRY_BACKOFF_SECONDS", 10.0, minimum=0.0),
         retry_backoff_max_seconds=_get_float("RETRY_BACKOFF_MAX_SECONDS", 120.0, minimum=0.0),
         insert_chunk_size=_get_int("DB_INSERT_CHUNK_SIZE", 2000, minimum=1),
-        commit_every_rows=_get_int("DB_COMMIT_EVERY_ROWS", 50_000, minimum=0),
+        commit_every_rows=_get_int("DB_COMMIT_EVERY_ROWS", 10_000, minimum=0),
         load_mode=load_mode,
         download_latest=_get_bool("DOWNLOAD_LATEST", False),
         auto_create_table=_get_bool("DB_AUTO_CREATE_TABLE", True),

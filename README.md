@@ -252,7 +252,8 @@ All settings are in **`.env`**; copy it from `.env.example`. Environment variabl
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` | itrend server | MySQL login. It needs SELECT, INSERT and UPDATE on the table (see `sql/grant_access.sql`). |
 | `DB_NAME` | `itrend` | Must be `itrend`; any other value is refused. |
 | `DB_LOAD_MODE` | `upsert` | `upsert` or `insert` (see [above](#upsert-or-insert)). |
-| `DB_COMMIT_EVERY_ROWS` | `50000` | Commit size. A run that stops halfway keeps the batches already committed and continues on the next run. |
+| `DB_COMMIT_EVERY_ROWS` | `10000` | Commit size. A run that stops halfway keeps the batches already committed and continues on the next run. |
+| `DB_QUERY_TIMEOUT_SECONDS` | `600` | Longest wait for one statement; a silently dropped connection is retried instead of hanging the run. |
 | `LOAD_FROM_DATE` | `2026-11-18` | Rows dated before this day are never loaded. Leave it blank to load every date. |
 | `REPORT_ID_TODAY` | `79745ecf-…` | The saved report's `reportId`. |
 | `AMAZON_ENTITY_ID` | `ENTITY1YST5GXMAIR36` | The advertiser account. |
