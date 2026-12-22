@@ -31,6 +31,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+import time
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -70,6 +72,15 @@ DDL_FILE = PROJECT_ROOT / "sql" / "create_search_term_placement_data.sql"
 #: MySQL errors a second attempt can plausibly get past.
 TRANSIENT_MYSQL_ERRNOS = frozenset({1205, 1213, 2003, 2006, 2013, 2055})
 
+#: A committed batch whose connection drops is retried on a fresh connection
+#: this many times, after these waits (seconds), before the load gives up.
+BATCH_RETRY_DELAYS: tuple[float, ...] = (10.0, 30.0, 60.0, 120.0)
+
+
+def _is_transient(exc: SQLAlchemyError) -> bool:
+    errno = getattr(getattr(exc, "orig", None), "errno", None)
+    return bool(getattr(exc, "connection_invalidated", False) or errno in TRANSIENT_MYSQL_ERRNOS)
+
 #: Database column -> kind, for the columns the processor knows by name.
 _KNOWN_KINDS: dict[str, str] = {name: kind for name, kind in KNOWN_COLUMNS.values()}
 #: Text columns that only ever hold short codes / statuses.
@@ -84,8 +95,7 @@ _VARCHAR_BYTES_LIMIT = 48_000  # stay well under MySQL's 65,535-byte row limit (
 def _database_error(message: str, exc: SQLAlchemyError) -> DatabaseError:
     """Wrap a driver failure, marking it transient when a retry could succeed."""
     error = DatabaseError(message)
-    errno = getattr(getattr(exc, "orig", None), "errno", None)
-    error.transient = bool(getattr(exc, "connection_invalidated", False) or errno in TRANSIENT_MYSQL_ERRNOS)
+    error.transient = _is_transient(exc)
     return error
 
 
@@ -223,7 +233,14 @@ class PlacementDatabase:
     """Schema checks, creation and keyed writes for the one allowed table."""
 
     def __init__(
-        self, engine: Engine, table_name: str = TARGET_TABLE, *, chunk_size: int = 2000, commit_every: int = 0
+        self,
+        engine: Engine,
+        table_name: str = TARGET_TABLE,
+        *,
+        chunk_size: int = 2000,
+        commit_every: int = 0,
+        batch_retry_delays: Sequence[float] = BATCH_RETRY_DELAYS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if table_name not in ALLOWED_TABLES:
             raise DatabaseError(
@@ -234,6 +251,8 @@ class PlacementDatabase:
         self.chunk_size = chunk_size
         #: Rows per committed batch (0 = one transaction).
         self.commit_every = commit_every
+        self.batch_retry_delays = tuple(batch_retry_delays)
+        self._sleep = sleep
         self._table: Table | None = None
 
     # -- schema -------------------------------------------------------------
@@ -473,21 +492,42 @@ class PlacementDatabase:
         try:
             for batch_start in range(0, total, batch):
                 batch_end = min(batch_start + batch, total)
-                batch_inserted = batch_existing = 0
-                with self.transaction() as connection:
-                    for start in range(batch_start, batch_end, self.chunk_size):
-                        stop = min(start + self.chunk_size, batch_end)
-                        count = select(func.count()).select_from(table).where(key_column.in_(keys[start:stop]))
-                        already = int(connection.execute(count).scalar_one())
-                        if not (already == stop - start and not update_existing):
-                            connection.execute(statement, list(records[start:stop]))
-                            present = int(connection.execute(count).scalar_one())
-                            if present != stop - start:
-                                raise DatabaseError(
-                                    f"After {mode} {present} row(s) exist for {stop - start} key(s); rolling back"
+                for attempt in range(len(self.batch_retry_delays) + 1):
+                    batch_inserted = batch_existing = 0
+                    try:
+                        with self.transaction() as connection:
+                            for start in range(batch_start, batch_end, self.chunk_size):
+                                stop = min(start + self.chunk_size, batch_end)
+                                count = select(func.count()).select_from(table).where(
+                                    key_column.in_(keys[start:stop])
                                 )
-                        batch_existing += already
-                        batch_inserted += stop - start - already
+                                already = int(connection.execute(count).scalar_one())
+                                if not (already == stop - start and not update_existing):
+                                    connection.execute(statement, list(records[start:stop]))
+                                    present = int(connection.execute(count).scalar_one())
+                                    if present != stop - start:
+                                        raise DatabaseError(
+                                            f"After {mode} {present} row(s) exist for {stop - start} key(s); "
+                                            "rolling back"
+                                        )
+                                batch_existing += already
+                                batch_inserted += stop - start - already
+                        break
+                    except SQLAlchemyError as exc:
+                        # The batch was rolled back (or never committed); keyed
+                        # writes make redoing it harmless.  Retry just this batch
+                        # on a fresh connection instead of failing the whole load.
+                        if attempt >= len(self.batch_retry_delays) or not _is_transient(exc):
+                            raise
+                        delay = self.batch_retry_delays[attempt]
+                        logger.warning(
+                            "%s of rows %d-%d failed (%s); %d row(s) are committed. Retrying this batch on a "
+                            "new connection in %.0fs (retry %d/%d)",
+                            mode, batch_start + 1, batch_end, getattr(exc, "orig", exc), committed, delay,
+                            attempt + 1, len(self.batch_retry_delays),
+                        )
+                        self.engine.dispose()
+                        self._sleep(delay)
                 committed = batch_end
                 inserted += batch_inserted
                 existing += batch_existing

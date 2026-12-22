@@ -113,3 +113,61 @@ def test_mysql_ddl(tmp_path):
     assert "report_date DATE NOT NULL" in ddl and "placement VARCHAR(512)" in ddl
     assert "ENGINE=InnoDB" in ddl and "CHARSET=utf8mb4" in ddl
     assert "search_term(100)" in ddl
+
+
+class _LostConnection(Exception):
+    errno = 2013  # Lost connection to MySQL server during query
+
+
+def _drop_connection_on(database: PlacementDatabase, monkeypatch: pytest.MonkeyPatch, failing_calls: set[int]):
+    """Make the Nth call(s) to database.transaction() fail as if MySQL dropped the connection."""
+    from sqlalchemy.exc import OperationalError
+
+    real = database.transaction
+    calls = {"n": 0}
+    # The test database lives in memory: a real dispose() would delete it.
+    monkeypatch.setattr(database.engine, "dispose", lambda *a, **k: None)
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] in failing_calls:
+            raise OperationalError("INSERT ...", {}, _LostConnection("Lost connection"))
+        return real()
+
+    monkeypatch.setattr(database, "transaction", flaky)
+    return calls
+
+
+def test_lost_connection_retries_only_the_failed_batch(engine, tmp_path, monkeypatch):
+    database = open_database(engine)
+    report = _report(tmp_path, [line(hour=h) for h in range(6)])
+    database.create_table(report)
+    database.validate_table()
+    database.commit_every = 3  # two batches of 3 rows
+    waits: list[float] = []
+    database._sleep = waits.append
+    calls = _drop_connection_on(database, monkeypatch, failing_calls={2})  # batch 2, first try
+
+    result = database.write("upsert", report.slices, database.lazy_records(report.frame))
+
+    assert (result.inserted, result.updated) == (6, 0)
+    assert calls["n"] == 3  # batch 1, batch 2 (dropped), batch 2 again -- batch 1 not redone
+    assert waits == [database.batch_retry_delays[0]]
+    assert len(_rows(database)) == 6 and database.duplicate_keys() == 0
+
+
+def test_lost_connection_gives_up_after_the_batch_retries(engine, tmp_path, monkeypatch):
+    database = open_database(engine)
+    report = _report(tmp_path, [line(hour=h) for h in range(6)])
+    database.create_table(report)
+    database.validate_table()
+    database.commit_every = 3
+    database.batch_retry_delays = (0.0, 0.0)
+    database._sleep = lambda _s: None
+    _drop_connection_on(database, monkeypatch, failing_calls={2, 3, 4})
+
+    with pytest.raises(DatabaseError, match="3 of 6 row\\(s\\) were already committed") as error:
+        database.write("upsert", report.slices, database.lazy_records(report.frame))
+
+    assert error.value.transient
+    assert len(_rows(database)) == 3
