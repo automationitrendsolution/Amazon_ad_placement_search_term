@@ -13,7 +13,8 @@ New rows are added; rows already in the table get the report's latest values
 (each hourly run refreshes the day's clicks, spend, sales ...).  Nothing is
 deleted.
 
-``insert`` adds new rows only; rows already in the table are left unchanged.
+``insert`` adds new rows only; rows already in the table are left unchanged
+(their keys are looked up first, and only the missing rows are sent).
 
 With ``DB_COMMIT_EVERY_ROWS`` = 0 a file is one transaction; otherwise every
 that many rows are committed on their own, so a big file survives a dropped
@@ -52,6 +53,7 @@ from sqlalchemy import (
     and_,
     case,
     create_engine,
+    event,
     func,
     inspect,
     select,
@@ -79,6 +81,22 @@ TRANSIENT_MYSQL_ERRNOS = frozenset({1205, 1213, 2003, 2006, 2013, 2055})
 #: ~30 minutes in all: long enough to ride out a server write stall (redo log
 #: full) or a restart, which is what a dropped connection usually means here.
 BATCH_RETRY_DELAYS: tuple[float, ...] = (15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 600.0)
+
+#: MySQL closes this program's connections after this many silent seconds.  A
+#: run that dies mid-batch (PC asleep, network lost) otherwise keeps its row
+#: locks for the server's wait_timeout (8 hours), and every other run fails with
+#: 1205.  Must stay below the total of BATCH_RETRY_DELAYS so a waiting run
+#: outlasts it.  Within a batch the real gaps between statements are seconds.
+SESSION_IDLE_TIMEOUT_SECONDS = 300
+
+
+def _limit_idle_time(dbapi_connection, _connection_record) -> None:
+    """Pool ``connect`` hook: set this session's ``wait_timeout``."""
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(f"SET SESSION wait_timeout = {SESSION_IDLE_TIMEOUT_SECONDS}")
+    finally:
+        cursor.close()
 
 
 def _is_transient(exc: SQLAlchemyError) -> bool:
@@ -123,7 +141,7 @@ class WriteResult:
 def create_db_engine(config: DatabaseConfig, *, echo: bool = False) -> Engine:
     """Pooled engine.  The URL is never logged with its password."""
     try:
-        return create_engine(
+        engine = create_engine(
             config.url,
             echo=echo,
             pool_pre_ping=True,
@@ -132,6 +150,8 @@ def create_db_engine(config: DatabaseConfig, *, echo: bool = False) -> Engine:
         )
     except SQLAlchemyError as exc:
         raise DatabaseError(f"Could not create engine for {config.safe_url}: {exc}") from exc
+    event.listen(engine, "connect", _limit_idle_time)
+    return engine
 
 
 # ---------------------------------------------------------------------------
@@ -506,9 +526,21 @@ class PlacementDatabase:
                                 count = select(func.count()).select_from(table).where(
                                     key_column.in_(keys[start:stop])
                                 )
-                                already = int(connection.execute(count).scalar_one())
-                                if not (already == stop - start and not update_existing):
-                                    connection.execute(statement, list(records[start:stop]))
+                                rows = None
+                                if update_existing:
+                                    already = int(connection.execute(count).scalar_one())
+                                    rows = list(records[start:stop])
+                                else:
+                                    # Send only the missing rows: MySQL rejects each
+                                    # existing one individually, which is very slow.
+                                    stored = set(connection.execute(
+                                        select(key_column).where(key_column.in_(keys[start:stop]))
+                                    ).scalars())
+                                    already = len(stored)
+                                    if already < stop - start:
+                                        rows = [r for r in records[start:stop] if r[ROW_KEY_COLUMN] not in stored]
+                                if rows:
+                                    connection.execute(statement, rows)
                                     present = int(connection.execute(count).scalar_one())
                                     if present != stop - start:
                                         raise DatabaseError(

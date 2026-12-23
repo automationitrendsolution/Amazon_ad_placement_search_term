@@ -6,9 +6,18 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import MetaData, Table, func, select
+from sqlalchemy import MetaData, Table, event, func, select
 
-from app.database import PlacementDatabase, mysql_ddl, table_for_report
+from app.config import DatabaseConfig
+from app.database import (
+    BATCH_RETRY_DELAYS,
+    SESSION_IDLE_TIMEOUT_SECONDS,
+    PlacementDatabase,
+    _limit_idle_time,
+    create_db_engine,
+    mysql_ddl,
+    table_for_report,
+)
 from app.exceptions import DatabaseError
 from app.placement_processor import read_placement_report, transform_placement_report
 
@@ -105,6 +114,29 @@ def test_insert_mode_keeps_existing_values(engine, tmp_path):
     assert _rows(database)[0][2] == 1
 
 
+def test_insert_mode_sends_only_the_missing_rows(engine, tmp_path):
+    """MySQL rejects existing rows one by one, so a partly loaded chunk must not re-send them."""
+    database = open_database(engine)
+    _load(database, _report(tmp_path, [line(hour=h, clicks=1) for h in (0, 2)]))
+    sent: list[int] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def record(_conn, _cursor, statement, parameters, _context, executemany):
+        if statement.startswith("INSERT"):
+            sent.append(len(parameters) if executemany else 1)
+
+    report = _report(tmp_path, [line(hour=h, clicks=9) for h in range(4)], database)
+    result = _load(database, report, mode="insert")
+    assert (result.inserted, result.skipped) == (2, 2)
+    assert sum(sent) == 2
+    assert [(h, c) for h, _, c, _ in _rows(database)] == [(0, 1), (1, 9), (2, 1), (3, 9)]
+
+    sent.clear()
+    result = _load(database, report, mode="insert")
+    assert (result.inserted, result.skipped) == (0, 4)
+    assert sent == []
+
+
 def test_table_without_unique_row_key_is_refused(engine):
     metadata = MetaData()
     from sqlalchemy import BigInteger, Column, DateTime, String
@@ -193,3 +225,17 @@ def test_lost_connection_gives_up_after_the_batch_retries(engine, tmp_path, monk
 
     assert error.value.transient
     assert len(_rows(database)) == 3
+
+
+def test_abandoned_connections_expire_before_the_retries_run_out():
+    """A run that died mid-batch must release its row locks while others still retry (error 1205)."""
+    from unittest.mock import MagicMock
+
+    engine = create_db_engine(DatabaseConfig(host="db", port=3306, name="itrend", user="u", password="p"))
+    assert event.contains(engine, "connect", _limit_idle_time)
+    connection = MagicMock()
+    _limit_idle_time(connection, None)
+    connection.cursor().execute.assert_called_once_with(
+        f"SET SESSION wait_timeout = {SESSION_IDLE_TIMEOUT_SECONDS}"
+    )
+    assert SESSION_IDLE_TIMEOUT_SECONDS < sum(BATCH_RETRY_DELAYS)
